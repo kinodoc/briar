@@ -109,17 +109,21 @@ final class RelaySessionDispatcher {
 				}
 				throw new IOException("Unable to create relay session", e);
 			}
+			IOException registrationFailure = null;
 			synchronized (this) {
 				pending.remove(key);
 				if (closed) {
-					session.fail(closeException);
-					throw closedException();
+					registrationFailure = closedException();
+				} else if (sessions.containsKey(key)) {
+					registrationFailure =
+							new IOException("Duplicate relay session ID");
+				} else {
+					sessions.put(key, session);
 				}
-				if (sessions.containsKey(key)) {
-					session.fail(new IOException("Duplicate relay session ID"));
-					throw new IOException("Duplicate relay session ID");
-				}
-				sessions.put(key, session);
+			}
+			if (registrationFailure != null) {
+				session.fail(registrationFailure);
+				throw registrationFailure;
 			}
 		}
 
