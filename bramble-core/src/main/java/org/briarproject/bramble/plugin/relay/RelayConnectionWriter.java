@@ -160,10 +160,8 @@ final class RelayConnectionWriter implements AutoCloseable {
 			SessionQueue queue = requireSession(sessionId);
 			while (!closed && !queue.removed && !queue.resetQueued
 					&& !queue.closeQueued
-					&& (queue.queuedBytes + copy.length
-					> maxQueuedBytesPerSession
-					|| queuedBytesTotal + copy.length
-					> maxQueuedBytesTotal)) {
+					&& (copy.length > maxQueuedBytesPerSession - queue.queuedBytes
+					|| copy.length > maxQueuedBytesTotal - queuedBytesTotal)) {
 				lock.wait();
 			}
 			checkOpen();
@@ -243,6 +241,7 @@ final class RelayConnectionWriter implements AutoCloseable {
 					batchFrames = 0;
 				}
 			}
+			// close() may be called with a partially filled batch.
 			if (batchFrames > 0) output.flush();
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
@@ -282,6 +281,11 @@ final class RelayConnectionWriter implements AutoCloseable {
 			queue.openQueued = false;
 			queue.openSent = true;
 		}
+		if ((selection.intent.type == RelayFrameCodec.Type.OPEN
+				|| selection.intent.type == RelayFrameCodec.Type.ACK)
+				&& !queue.initialFrameSent) {
+			queue.initialFrameSent = true;
+		}
 		if (selection.intent == queue.pendingAck) queue.pendingAck = null;
 		return new RelayFrameCodec.Frame(selection.intent.type,
 				queue.key.bytes, sequence, selection.intent.payload);
@@ -307,6 +311,7 @@ final class RelayConnectionWriter implements AutoCloseable {
 		int size = sessionOrder.size();
 		for (int i = 0; i < size; i++) {
 			SessionQueue queue = sessionOrder.get((dataCursor + i) % size);
+			if (!queue.initialFrameSent) continue;
 			OutboundIntent intent = queue.data.peekFirst();
 			if (intent == null) continue;
 			if (intent.type == RelayFrameCodec.Type.CLOSE) return true;
@@ -322,6 +327,7 @@ final class RelayConnectionWriter implements AutoCloseable {
 		for (int i = 0; i < size; i++) {
 			int index = (dataCursor + i) % size;
 			SessionQueue queue = sessionOrder.get(index);
+			if (!queue.initialFrameSent) continue;
 			OutboundIntent intent = queue.data.peekFirst();
 			if (intent == null) continue;
 			if (intent.type == RelayFrameCodec.Type.DATA) {
@@ -386,7 +392,13 @@ final class RelayConnectionWriter implements AutoCloseable {
 			}
 			lock.notifyAll();
 		}
-		if (notify) failureHandler.onConnectionFailure(exception);
+		if (notify) {
+			try {
+				failureHandler.onConnectionFailure(exception);
+			} catch (RuntimeException ignored) {
+				// The parent connection is already marked failed.
+			}
+		}
 	}
 
 	@Override
@@ -416,6 +428,7 @@ final class RelayConnectionWriter implements AutoCloseable {
 		private boolean sequenceExhausted;
 		private boolean openQueued;
 		private boolean openSent;
+		private boolean initialFrameSent;
 		private boolean closeQueued;
 		private boolean resetQueued;
 		private boolean removed;
