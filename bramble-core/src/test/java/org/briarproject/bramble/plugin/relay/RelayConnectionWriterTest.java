@@ -160,7 +160,7 @@ public class RelayConnectionWriterTest {
 
 		flow.setInitialPeerLimit(4096);
 		writer.signalWindowUpdate();
-		byte[] allBytes = output.awaitBytes(116, 2000);
+		byte[] allBytes = output.awaitBytes(119, 2000);
 		List<RelayFrameCodec.Frame> frames = decode(allBytes);
 
 		assertEquals(3, frames.size());
@@ -187,7 +187,7 @@ public class RelayConnectionWriterTest {
 		writer.enqueueAck(sessionId, 8192);
 		writer.enqueueAck(sessionId, 12288);
 		output.release.countDown();
-		byte[] bytes = output.awaitBytes(76);
+		byte[] bytes = output.awaitBytes(84);
 		List<RelayFrameCodec.Frame> frames = decode(bytes);
 
 		assertEquals(2, frames.size());
@@ -210,7 +210,7 @@ public class RelayConnectionWriterTest {
 		writer.enqueueData(sessionId, new byte[] {1, 2});
 		writer.enqueueClose(sessionId);
 
-		byte[] bytes = output.awaitBytes(78, 2000);
+		byte[] bytes = output.awaitBytes(112, 2000);
 		List<RelayFrameCodec.Frame> frames = decode(bytes);
 		assertEquals(3, frames.size());
 		assertEquals(RelayFrameCodec.Type.OPEN, frames.get(0).getType());
