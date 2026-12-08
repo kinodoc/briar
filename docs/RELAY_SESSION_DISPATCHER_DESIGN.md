@@ -47,6 +47,19 @@ A single authenticated TLS connection carries multiple independent Bramble duple
 - A TLS write/flush failure fails the parent connection and all sessions.
 - Does not hold a session lock while performing blocking TLS I/O.
 
+#### Writer ordering and sequence ownership
+
+- The writer is the sole owner of each session's outbound frame sequence counter. Producers enqueue frame intents, not pre-numbered wire frames.
+- Each session has a priority control lane for OPEN, ACK and RESET, plus an ordered data lane containing DATA and CLOSE. This permits control progress without allowing CLOSE to overtake earlier DATA.
+- Sequence numbers are assigned only when the writer selects an intent for transmission. Thus a priority control frame cannot create a sequence gap by overtaking queued DATA.
+- OPEN is the first outbound frame for a locally initiated session. DATA remains ineligible until the peer's initial ACK/window has been processed.
+- ACK updates may be coalesced only while still queued and not selected for writing. The newest absolute receive limit must be retained.
+- RESET terminates the session; queued DATA/CLOSE intents for that session are discarded. The writer must not emit later frames for a reset session.
+- Control traffic is bounded independently from DATA. A control burst limit forces the scheduler to send eligible DATA before selecting more controls, preventing DATA starvation.
+- CLOSE is an ordered terminal marker in the data lane: it is emitted only after all earlier DATA intents for that direction.
+- Flow-control credit is reserved immediately before selecting a DATA intent for the wire. If credit is unavailable, that session is skipped without blocking other sessions.
+- The writer removes an intent from queues and releases queue-budget accounting only as part of a defined selection/write transition; write failure is connection-fatal, so a partially emitted frame is never retried on the same TLS stream.
+
 ### RelaySessionDispatcher
 
 - Owns the session-ID-to-session map for one TLS connection.
