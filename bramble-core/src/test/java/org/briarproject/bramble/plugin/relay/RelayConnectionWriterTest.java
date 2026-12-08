@@ -156,7 +156,8 @@ public class RelayConnectionWriterTest {
 		writer.enqueueData(sessionId, new byte[] {7});
 		writer.enqueueAck(sessionId, 8192);
 		byte[] firstBytes = output.awaitBytes(42, 2000);
-		assertEquals(42, firstBytes.length);
+		List<RelayFrameCodec.Frame> firstFrames = decode(firstBytes);
+		assertEquals(RelayFrameCodec.Type.OPEN, firstFrames.get(0).getType());
 
 		flow.setInitialPeerLimit(4096);
 		writer.signalWindowUpdate();
