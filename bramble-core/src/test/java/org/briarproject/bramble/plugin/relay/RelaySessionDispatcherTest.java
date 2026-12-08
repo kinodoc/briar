@@ -146,6 +146,53 @@ public class RelaySessionDispatcherTest {
 	}
 
 	@Test
+	public void rejectsInboundOpenWhenSessionLimitIsReached()
+			throws Exception {
+		final List<RelayFrameCodec.ResetCode> rejected = new ArrayList<>();
+		RelaySessionDispatcher.IncomingSessionFactory factory =
+				new RelaySessionDispatcher.IncomingSessionFactory() {
+					@Override
+					public RelaySessionDispatcher.Session create(byte[] id) {
+						return new RecordingSession();
+					}
+
+					@Override
+					public void reject(byte[] id,
+							RelayFrameCodec.ResetCode code) {
+						rejected.add(code);
+					}
+				};
+		RelaySessionDispatcher dispatcher =
+				new RelaySessionDispatcher(1, factory);
+		dispatcher.register(id(13), new RecordingSession());
+		dispatcher.dispatch(new RelayFrameCodec.Frame(
+				RelayFrameCodec.Type.OPEN, id(14), 0,
+				RelayFrameCodec.encodeWindow(1024)));
+
+		assertEquals(1, dispatcher.getSessionCount());
+		assertEquals(1, rejected.size());
+		assertEquals(RelayFrameCodec.ResetCode.RESOURCE_LIMIT,
+				rejected.get(0));
+		assertFalse(dispatcher.isClosed());
+	}
+
+	@Test
+	public void ignoresInboundOpenWithNonzeroInitialSequence()
+			throws Exception {
+		final int[] created = {0};
+		RelaySessionDispatcher dispatcher = new RelaySessionDispatcher(2,
+				sessionId -> {
+					created[0]++;
+					return new RecordingSession();
+				});
+		dispatcher.dispatch(new RelayFrameCodec.Frame(
+				RelayFrameCodec.Type.OPEN, id(15), 1,
+				RelayFrameCodec.encodeWindow(1024)));
+		assertEquals(0, created[0]);
+		assertEquals(0, dispatcher.getSessionCount());
+	}
+
+	@Test
 	public void rejectsDuplicateSessionIds() throws Exception {
 		RelaySessionDispatcher dispatcher = new RelaySessionDispatcher(2,
 				sessionId -> new RecordingSession());
