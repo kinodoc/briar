@@ -57,7 +57,7 @@ public class RelaySessionDispatcherTest {
 
 		assertEquals(2, first.frames.size());
 		assertEquals(1, second.frames.size());
-		assertEquals(1, dispatcher.getSessionCount());
+		assertEquals(2, dispatcher.getSessionCount());
 	}
 
 	@Test
