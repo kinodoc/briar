@@ -24,6 +24,15 @@ final class RelaySessionDispatcher {
 
 	interface IncomingSessionFactory {
 		Session create(byte[] sessionId) throws IOException;
+
+		/**
+		 * Rejects a new OPEN. Implementations should enqueue RESET(sequence 0)
+		 * with the supplied code. This callback must not perform blocking I/O.
+		 */
+		default void reject(byte[] sessionId,
+				RelayFrameCodec.ResetCode code) throws IOException {
+			// A factory may choose to silently reject when no writer is ready.
+		}
 	}
 
 	private final int maxSessions;
@@ -73,41 +82,55 @@ final class RelaySessionDispatcher {
 		byte[] id = frame.getSessionId();
 		SessionId key = new SessionId(id);
 		Session session;
+		boolean rejectForLimit = false;
 		synchronized (this) {
 			if (closed) throw closedException();
 			session = sessions.get(key);
 			if (session == null && frame.getType()
 					!= RelayFrameCodec.Type.OPEN) return;
 			if (session == null) {
-				if (frame.getSequence() != 0) {
-					throw new IOException("Relay OPEN must start at sequence zero");
-				}
+				if (frame.getSequence() != 0) return;
 				if (sessions.size() + pending.size() >= maxSessions) {
-					throw new IOException("Relay session limit reached");
+					rejectForLimit = true;
+				} else if (pending.containsKey(key)) {
+					return;
+				} else {
+					pending.put(key, Boolean.TRUE);
 				}
-				if (pending.containsKey(key)) {
-					throw new IOException("Duplicate pending relay session ID");
-				}
-				pending.put(key, Boolean.TRUE);
 			}
+		}
+
+		if (rejectForLimit) {
+			incomingSessionFactory.reject(id.clone(),
+					RelayFrameCodec.ResetCode.RESOURCE_LIMIT);
+			return;
 		}
 
 		if (session == null) {
 			try {
 				session = incomingSessionFactory.create(id.clone());
 				if (session == null) {
-					throw new IOException("Relay session factory returned null");
+					incomingSessionFactory.reject(id.clone(),
+							RelayFrameCodec.ResetCode.RESOURCE_LIMIT);
+					synchronized (this) {
+						pending.remove(key);
+					}
+					return;
 				}
 			} catch (IOException e) {
 				synchronized (this) {
 					pending.remove(key);
 				}
-				throw e;
+				incomingSessionFactory.reject(id.clone(),
+						RelayFrameCodec.ResetCode.RESOURCE_LIMIT);
+				return;
 			} catch (RuntimeException e) {
 				synchronized (this) {
 					pending.remove(key);
 				}
-				throw new IOException("Unable to create relay session", e);
+				incomingSessionFactory.reject(id.clone(),
+						RelayFrameCodec.ResetCode.RESOURCE_LIMIT);
+				return;
 			}
 			IOException registrationFailure = null;
 			synchronized (this) {
@@ -122,7 +145,7 @@ final class RelaySessionDispatcher {
 				}
 			}
 			if (registrationFailure != null) {
-				session.fail(registrationFailure);
+				safeFail(session, registrationFailure);
 				throw registrationFailure;
 			}
 		}
@@ -131,12 +154,12 @@ final class RelaySessionDispatcher {
 			session.handleFrame(frame);
 		} catch (IOException e) {
 			removeSession(id, session);
-			session.fail(e);
+			safeFail(session, e);
 		} catch (RuntimeException e) {
 			IOException failure = new IOException(
 					"Unexpected relay session failure", e);
 			removeSession(id, session);
-			session.fail(failure);
+			safeFail(session, failure);
 		}
 	}
 
@@ -169,11 +192,19 @@ final class RelaySessionDispatcher {
 			sessions.clear();
 			pending.clear();
 		}
-		for (Session session : toFail) session.fail(exception);
+		for (Session session : toFail) safeFail(session, exception);
 	}
 
 	void close() {
 		close(new IOException("Relay connection closed"));
+	}
+
+	private static void safeFail(Session session, IOException exception) {
+		try {
+			session.fail(exception);
+		} catch (RuntimeException ignored) {
+			// Continue cleaning up other sessions if one callback misbehaves.
+		}
 	}
 
 	private IOException closedException() {
