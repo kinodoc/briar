@@ -2,8 +2,8 @@ package org.briarproject.bramble.plugin.relay;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.util.ArrayList;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -97,33 +97,29 @@ final class RelayConnectionWriter implements AutoCloseable {
 	void enqueueReset(byte[] sessionId, RelayFrameCodec.ResetCode code)
 			throws IOException {
 		if (code == null) throw new NullPointerException();
-		SessionQueue queue;
 		synchronized (lock) {
 			checkOpen();
-			queue = requireSession(sessionId);
+			SessionQueue queue = requireSession(sessionId);
 			if (queue.resetQueued) return;
 			discardQueuedIntents(queue);
-			queue.resetQueued = true;
 			addControl(queue, RelayFrameCodec.Type.RESET,
 					RelayFrameCodec.encodeResetCode(code), false);
+			queue.resetQueued = true;
 			lock.notifyAll();
 		}
 	}
 
 	private void enqueueControl(byte[] sessionId, RelayFrameCodec.Type type,
 			byte[] payload) throws IOException {
-		SessionQueue queue;
 		synchronized (lock) {
 			checkOpen();
-			queue = requireSession(sessionId);
-			if (queue.resetQueued) {
-				throw new IOException("Relay session is being reset");
+			SessionQueue queue = requireSession(sessionId);
+			if (queue.resetQueued || queue.removed) {
+				throw new IOException("Relay session is being reset or removed");
 			}
-			if (type == RelayFrameCodec.Type.OPEN) {
-				if (queue.openQueued || queue.openSent) {
-					throw new IOException("Relay OPEN already queued");
-				}
-				queue.openQueued = true;
+			if (type == RelayFrameCodec.Type.OPEN
+					&& (queue.openQueued || queue.openSent)) {
+				throw new IOException("Relay OPEN already queued");
 			}
 			if (type == RelayFrameCodec.Type.ACK && queue.pendingAck != null) {
 				queue.pendingAck.payload = payload.clone();
@@ -131,6 +127,7 @@ final class RelayConnectionWriter implements AutoCloseable {
 				return;
 			}
 			addControl(queue, type, payload, type == RelayFrameCodec.Type.ACK);
+			if (type == RelayFrameCodec.Type.OPEN) queue.openQueued = true;
 			lock.notifyAll();
 		}
 	}
@@ -161,7 +158,8 @@ final class RelayConnectionWriter implements AutoCloseable {
 		byte[] copy = payload.clone();
 		synchronized (lock) {
 			SessionQueue queue = requireSession(sessionId);
-			while (!closed && !queue.resetQueued && !queue.closeQueued
+			while (!closed && !queue.removed && !queue.resetQueued
+					&& !queue.closeQueued
 					&& (queue.queuedBytes + copy.length
 					> maxQueuedBytesPerSession
 					|| queuedBytesTotal + copy.length
@@ -169,7 +167,7 @@ final class RelayConnectionWriter implements AutoCloseable {
 				lock.wait();
 			}
 			checkOpen();
-			if (queue.resetQueued || queue.closeQueued) {
+			if (queue.removed || queue.resetQueued || queue.closeQueued) {
 				throw new IOException("Relay session output is closed");
 			}
 			queue.data.addLast(new OutboundIntent(
@@ -209,6 +207,7 @@ final class RelayConnectionWriter implements AutoCloseable {
 		synchronized (lock) {
 			SessionQueue queue = sessions.remove(new SessionKey(sessionId));
 			if (queue == null) return;
+			queue.removed = true;
 			discardQueuedIntents(queue);
 			sessionOrder.remove(queue);
 			if (dataCursor >= sessionOrder.size()) dataCursor = 0;
@@ -222,24 +221,19 @@ final class RelayConnectionWriter implements AutoCloseable {
 		try {
 			while (true) {
 				RelayFrameCodec.Frame frame;
+				boolean flushOnly = false;
 				synchronized (lock) {
-					while (!closed && (frame = selectNextFrame()) == null) {
-						if (batchFrames > 0) break;
-						lock.wait();
-					}
-					if (closed) return;
 					frame = selectNextFrame();
-					if (frame == null) {
-						// Flush any partial batch before waiting for more work.
-						if (batchFrames > 0) {
-							batchFrames = 0;
-						} else {
-							continue;
-						}
+					while (!closed && frame == null && batchFrames == 0) {
+						lock.wait();
+						frame = selectNextFrame();
 					}
+					if (closed) break;
+					if (frame == null) flushOnly = true;
 				}
-				if (frame == null) {
+				if (flushOnly) {
 					output.flush();
+					batchFrames = 0;
 					continue;
 				}
 				RelayFrameCodec.writeFrame(output, frame, false);
@@ -249,6 +243,7 @@ final class RelayConnectionWriter implements AutoCloseable {
 					batchFrames = 0;
 				}
 			}
+			if (batchFrames > 0) output.flush();
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
 			failConnection(new IOException("Relay writer interrupted", e));
@@ -273,9 +268,7 @@ final class RelayConnectionWriter implements AutoCloseable {
 			selection = selectData();
 			if (selection != null) controlBurst = 0;
 		}
-		if (selection == null) {
-			selection = selectControl();
-		}
+		if (selection == null) selection = selectControl();
 		if (selection == null) return null;
 
 		SessionQueue queue = selection.queue;
@@ -317,18 +310,13 @@ final class RelayConnectionWriter implements AutoCloseable {
 			OutboundIntent intent = queue.data.peekFirst();
 			if (intent == null) continue;
 			if (intent.type == RelayFrameCodec.Type.CLOSE) return true;
-			try {
-				// Do not reserve here: selectData() performs the one reservation.
-				if (queue.flowControl.getPeerLimit()
-						> queue.flowControl.getSentBytes()) return true;
-			} catch (RuntimeException ignored) {
-				// A broken session is skipped; its owner will reset/close it.
-			}
+			if (queue.flowControl.getPeerLimit()
+					> queue.flowControl.getSentBytes()) return true;
 		}
 		return false;
 	}
 
-	private OutboundSelection selectData() throws IOException {
+	private OutboundSelection selectData() {
 		int size = sessionOrder.size();
 		if (size == 0) return null;
 		for (int i = 0; i < size; i++) {
@@ -416,7 +404,6 @@ final class RelayConnectionWriter implements AutoCloseable {
 			}
 			lock.notifyAll();
 		}
-		writerThread.interrupt();
 	}
 
 	private static final class SessionQueue {
@@ -431,6 +418,7 @@ final class RelayConnectionWriter implements AutoCloseable {
 		private boolean openSent;
 		private boolean closeQueued;
 		private boolean resetQueued;
+		private boolean removed;
 		private OutboundIntent pendingAck;
 
 		private SessionQueue(SessionKey key,
